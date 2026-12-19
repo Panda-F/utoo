@@ -36,12 +36,17 @@ pub async fn find_workspace_path(cwd: &Path, workspace: &str) -> Result<PathBuf>
     anyhow::bail!("Workspace '{workspace}' not found")
 }
 
+/// Resolve the workspace root without changing the process working directory.
+pub async fn find_project_root(cwd: &Path) -> Result<PathBuf> {
+    FsContext::discovery().find_root_path(cwd).await
+}
+
 /// Resolve the workspace root and change into it.
 ///
 /// This is the standard entry point for commands that operate on the
 /// project root (install, update, deps, etc.).
 pub async fn init_project_root(cwd: &Path) -> Result<PathBuf> {
-    let root_dir = FsContext::discovery().find_root_path(cwd).await?;
+    let root_dir = find_project_root(cwd).await?;
     chdir_if_needed(cwd, root_dir, "workspace root")
 }
 

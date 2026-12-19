@@ -589,6 +589,14 @@ impl NodeManifest {
         }
     }
 
+    /// Whether this manifest declares `"private": true`.
+    pub fn is_private(&self) -> bool {
+        match self {
+            NodeManifest::Local(pkg) => pkg.private.unwrap_or(false),
+            NodeManifest::Registry(_) => false,
+        }
+    }
+
     /// Read a field that exists on both variants (or just one), picking the
     /// right source. Collapses the `match self { Local => …, Registry => … }`
     /// skeleton that every borrowing accessor below would otherwise repeat;

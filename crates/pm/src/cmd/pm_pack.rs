@@ -2,10 +2,12 @@ use anyhow::{Context, Result};
 use colored::Colorize;
 use std::collections::HashMap;
 use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::CliError;
-use crate::helper::workspace::init_project_root;
+use crate::helper::workspace::find_project_root;
 use crate::model::RunMode;
 use crate::model::cli_output::{
     PackFile, PackOutput, PackResult as CliPackResult, WorkspacePackResult,
@@ -62,17 +64,47 @@ pub async fn pack(
 
     let roots = resolve_pack_roots(&current_dir, filter, skip_private).await?;
 
+    // Pre-collect planned output paths across all selected members so repeated
+    // runs exclude previous run outputs during file collection without hiding
+    // unrelated `.tgz` files.
+    let mut excluded_outputs = Vec::with_capacity(roots.len());
+    for package_root in &roots {
+        if let Ok(pkg) = get_or_load_package_json(package_root).await
+            && !pkg.version.is_empty()
+        {
+            let name = pkg
+                .publish_config
+                .as_ref()
+                .and_then(|cfg| cfg.extra.get("name").and_then(|v| v.as_str()))
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&pkg.name);
+            let output_dir = destination.as_deref().unwrap_or(package_root.as_path());
+            excluded_outputs
+                .push(output_dir.join(pack_service::tarball_filename_for(name, &pkg.version)));
+        }
+    }
+
     // Pack every selected workspace in memory before writing any tarballs to
     // disk so:
     // 1. A tarball written to `--pack-destination` inside another member's
     //    directory cannot be swept into a later package's archive.
-    // 2. Output filename collisions across members (e.g. `@foo/bar` and
-    //    `foo-bar` in the same destination) fail before overwriting anything.
+    // 2. Output filename collisions across members (including case-insensitive
+    //    filesystems) fail before overwriting anything.
     let mut packed = Vec::with_capacity(roots.len());
     for package_root in roots {
-        let result = pack_service::pack(&package_root, output)
-            .await
-            .with_context(|| format!("Failed to pack {}", package_root.display()))?;
+        let result = pack_service::pack_with_excluded_paths(
+            &package_root,
+            output,
+            destination.as_deref(),
+            &excluded_outputs,
+        )
+        .await
+        .with_context(|| format!("Failed to pack {}", package_root.display()))?;
+        let actual_output = destination
+            .as_deref()
+            .unwrap_or(package_root.as_path())
+            .join(result.tarball_filename());
+        excluded_outputs.push(actual_output);
         packed.push((package_root, result));
     }
 
@@ -126,15 +158,17 @@ fn plan_workspace_tarball_paths(
         return Ok(vec![None; packed.len()]);
     }
 
-    let mut seen: HashMap<PathBuf, String> = HashMap::with_capacity(packed.len());
+    let mut seen_exact: HashMap<PathBuf, String> = HashMap::with_capacity(packed.len());
+    let mut seen_folded: HashMap<PathBuf, (PathBuf, String)> = HashMap::with_capacity(packed.len());
+    let mut case_insensitive_dirs: HashMap<PathBuf, bool> = HashMap::new();
     let mut planned = Vec::with_capacity(packed.len());
 
     for (package_root, result) in packed {
         let output_dir = destination.unwrap_or(package_root.as_path());
         let filename = result.tarball_filename();
         let raw_path = output_dir.join(&filename);
-        let key = normalize_lexical_path(&raw_path);
-        if let Some(existing_pkg) = seen.insert(key, result.name.clone()) {
+        let exact_key = normalize_lexical_path(&raw_path);
+        if let Some(existing_pkg) = seen_exact.insert(exact_key.clone(), result.name.clone()) {
             anyhow::bail!(
                 "Tarball filename collision at {}: both '{}' and '{}' produce '{}'",
                 raw_path.display(),
@@ -143,10 +177,78 @@ fn plan_workspace_tarball_paths(
                 filename
             );
         }
+
+        let folded_key = case_fold_path(&exact_key);
+        if let Some((existing_path, existing_pkg)) = seen_folded.get(&folded_key) {
+            if is_dir_case_insensitive(output_dir, &mut case_insensitive_dirs) {
+                anyhow::bail!(
+                    "Tarball filename collision on case-insensitive filesystem: '{}' ({}) and '{}' ({}) map to the same output path",
+                    existing_pkg,
+                    existing_path.display(),
+                    result.name,
+                    raw_path.display()
+                );
+            }
+        } else {
+            seen_folded.insert(folded_key, (raw_path.clone(), result.name.clone()));
+        }
+
         planned.push(Some(raw_path));
     }
 
     Ok(planned)
+}
+
+fn case_fold_path(path: &Path) -> PathBuf {
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect()
+}
+
+fn is_dir_case_insensitive(dir: &Path, cache: &mut HashMap<PathBuf, bool>) -> bool {
+    let probe_dir = dir
+        .ancestors()
+        .find(|ancestor| ancestor.is_dir())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    if let Some(&cached) = cache.get(&probe_dir) {
+        return cached;
+    }
+
+    let result = probe_dir_case_insensitive(&probe_dir);
+    cache.insert(probe_dir, result);
+    result
+}
+
+fn probe_dir_case_insensitive(dir: &Path) -> bool {
+    let Ok(probe) = tempfile::Builder::new()
+        .prefix(".utoo-case-probe-A-")
+        .tempfile_in(dir)
+    else {
+        return cfg!(any(target_os = "macos", windows));
+    };
+
+    let Some(file_name) = probe.path().file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower_path = probe.path().with_file_name(file_name.to_ascii_lowercase());
+
+    #[cfg(unix)]
+    {
+        if let (Ok(orig_meta), Ok(lower_meta)) = (
+            std::fs::symlink_metadata(probe.path()),
+            std::fs::symlink_metadata(&lower_path),
+        ) {
+            return orig_meta.dev() == lower_meta.dev() && orig_meta.ino() == lower_meta.ino();
+        }
+        false
+    }
+
+    #[cfg(not(unix))]
+    {
+        lower_path.try_exists().unwrap_or(false)
+    }
 }
 
 fn normalize_lexical_path(path: &Path) -> PathBuf {
@@ -172,7 +274,8 @@ async fn pack_one(
     mode: RunMode,
     output: ScriptOutput,
 ) -> Result<(pack_service::PackResult, Option<PathBuf>)> {
-    let result = pack_service::pack(package_root, output).await?;
+    let result =
+        pack_service::pack_with_excluded_paths(package_root, output, destination, &[]).await?;
 
     let tarball_path = match mode {
         RunMode::DryRun => None,
@@ -204,7 +307,7 @@ async fn resolve_pack_roots(
     skip_private: bool,
 ) -> Result<Vec<PathBuf>> {
     let is_selected = matches!(filter, WorkspaceFilter::Selected(_));
-    let root = init_project_root(cwd).await?;
+    let root = find_project_root(cwd).await?;
     let private_policy = if skip_private {
         PrivateMemberPolicy::Skip
     } else {

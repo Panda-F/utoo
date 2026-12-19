@@ -3,8 +3,11 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use ignore::WalkBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use std::collections::HashSet;
 use std::fs;
 use std::io::{ErrorKind, Write};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use tar::{Builder, EntryType, Header};
 use utoo_ruborist::manifest::PackageJson;
@@ -31,20 +34,36 @@ pub struct PackResult {
     pub manifest: PackageJson,
 }
 
+/// Build the tarball filename from package name and version.
+///
+/// Scoped packages have `@` and `/` stripped, e.g. `@scope/pkg` → `scope-pkg-1.0.0.tgz`.
+pub fn tarball_filename_for(name: &str, version: &str) -> String {
+    format!(
+        "{}-{}.tgz",
+        name.replace('/', "-").replace('@', ""),
+        version
+    )
+}
+
 impl PackResult {
     /// Build the tarball filename from package name and version.
     ///
     /// Scoped packages have `@` and `/` stripped, e.g. `@scope/pkg` → `scope-pkg-1.0.0.tgz`.
     pub fn tarball_filename(&self) -> String {
-        format!(
-            "{}-{}.tgz",
-            self.name.replace('/', "-").replace('@', ""),
-            self.version
-        )
+        tarball_filename_for(&self.name, &self.version)
     }
 }
 
 pub async fn pack(package_root: &Path, output: ScriptOutput) -> Result<PackResult> {
+    pack_with_excluded_paths(package_root, output, None, &[]).await
+}
+
+pub async fn pack_with_excluded_paths(
+    package_root: &Path,
+    output: ScriptOutput,
+    destination: Option<&Path>,
+    extra_excluded_paths: &[PathBuf],
+) -> Result<PackResult> {
     let pkg = get_or_load_package_json(package_root).await?;
     let package_info = PackageInfo::from_package_json(package_root, &pkg)?;
     if pkg.version.is_empty() {
@@ -67,6 +86,15 @@ pub async fn pack(package_root: &Path, output: ScriptOutput) -> Result<PackResul
     let packed_manifest = normalized.unwrap_or_else(|| pkg.clone());
     validate_pack_name(&packed_manifest.name)?;
 
+    let mut excluded_paths = extra_excluded_paths.to_vec();
+    let own_output = destination
+        .unwrap_or(package_root)
+        .join(tarball_filename_for(
+            &packed_manifest.name,
+            &packed_manifest.version,
+        ));
+    excluded_paths.push(own_output);
+
     // collect_pack_files uses ignore::WalkBuilder which does synchronous I/O.
     // Run on a blocking thread to avoid stalling the tokio runtime.
     let package_root_owned = package_root.to_path_buf();
@@ -75,7 +103,7 @@ pub async fn pack(package_root: &Path, output: ScriptOutput) -> Result<PackResul
         // referenced files, so file selection must use the packed manifest.
         let data = packed_manifest.to_value();
         let package_root = package_root_owned.clone();
-        move || collect_pack_files(&package_root, &data)
+        move || collect_pack_files_with_exclusions(&package_root, &data, &excluded_paths)
     })
     .await??;
 
@@ -262,13 +290,23 @@ fn append_override<W: Write>(
 ///    - `referenced_files`: paths declared in `main`, `browser`, `bin`, `types`, `typings` — always included
 ///    - Whitelist: if `files` field exists, the file must match a pattern; otherwise all files
 ///      that passed layers 1–2 are included
+#[cfg(test)]
 fn collect_pack_files(
     package_root: &Path,
     package_json: &serde_json::Value,
 ) -> Result<Vec<(PathBuf, u64)>> {
+    collect_pack_files_with_exclusions(package_root, package_json, &[])
+}
+
+fn collect_pack_files_with_exclusions(
+    package_root: &Path,
+    package_json: &serde_json::Value,
+    excluded_output_paths: &[PathBuf],
+) -> Result<Vec<(PathBuf, u64)>> {
     let whitelist = compile_whitelist(package_json);
     let referenced_files = collect_referenced_files(package_json);
     let mandatory_references = collect_mandatory_references(package_json);
+    let excluded_outputs = ExcludedOutputSet::new(package_root, excluded_output_paths);
     let root_ignore = if whitelist.is_none() {
         load_root_ignore(package_root)?
     } else {
@@ -288,6 +326,9 @@ fn collect_pack_files(
         }
         let relative = entry.path().strip_prefix(package_root)?.to_path_buf();
         let rel_str = normalize_path(&relative.to_string_lossy());
+        if excluded_outputs.matches(entry.path(), &rel_str) {
+            continue;
+        }
 
         let included = is_always_included(&rel_str.to_lowercase())
             || referenced_files.contains(&rel_str)
@@ -314,6 +355,100 @@ fn collect_pack_files(
 
     files.sort_by(|(a, _), (b, _)| a.cmp(b));
     Ok(files)
+}
+
+/// Set of planned pack tarball paths to skip during file collection so
+/// repeated runs do not sweep previous output tarballs into new archives while
+/// keeping other intentionally bundled `.tgz` files eligible.
+struct ExcludedOutputSet {
+    rel_paths: HashSet<String>,
+    #[cfg(windows)]
+    lower_rel_paths: HashSet<String>,
+    #[cfg(unix)]
+    inodes: HashSet<(u64, u64)>,
+}
+
+impl ExcludedOutputSet {
+    fn new(package_root: &Path, excluded_paths: &[PathBuf]) -> Self {
+        let mut rel_paths = HashSet::new();
+        #[cfg(windows)]
+        let mut lower_rel_paths = HashSet::new();
+        #[cfg(unix)]
+        let mut inodes = HashSet::new();
+
+        if excluded_paths.is_empty() {
+            return Self {
+                rel_paths,
+                #[cfg(windows)]
+                lower_rel_paths,
+                #[cfg(unix)]
+                inodes,
+            };
+        }
+
+        let canonical_root = fs::canonicalize(package_root).unwrap_or_else(|_| {
+            std::path::absolute(package_root).unwrap_or_else(|_| package_root.to_path_buf())
+        });
+
+        for path in excluded_paths {
+            let resolved = resolve_existing_or_lexical(path);
+            if let Ok(rel) = resolved.strip_prefix(&canonical_root) {
+                let normalized = normalize_path(&rel.to_string_lossy());
+                #[cfg(windows)]
+                lower_rel_paths.insert(normalized.to_ascii_lowercase());
+                rel_paths.insert(normalized);
+            } else if let Ok(rel) = path.strip_prefix(package_root) {
+                let normalized = normalize_path(&rel.to_string_lossy());
+                #[cfg(windows)]
+                lower_rel_paths.insert(normalized.to_ascii_lowercase());
+                rel_paths.insert(normalized);
+            }
+
+            #[cfg(unix)]
+            if let Ok(meta) = fs::symlink_metadata(path) {
+                inodes.insert((meta.dev(), meta.ino()));
+            }
+        }
+
+        Self {
+            rel_paths,
+            #[cfg(windows)]
+            lower_rel_paths,
+            #[cfg(unix)]
+            inodes,
+        }
+    }
+
+    fn matches(&self, entry_path: &Path, rel_str: &str) -> bool {
+        if self.rel_paths.contains(rel_str) {
+            return true;
+        }
+        #[cfg(windows)]
+        if self.lower_rel_paths.contains(&rel_str.to_ascii_lowercase()) {
+            return true;
+        }
+        #[cfg(unix)]
+        if !self.inodes.is_empty()
+            && let Ok(meta) = fs::symlink_metadata(entry_path)
+            && self.inodes.contains(&(meta.dev(), meta.ino()))
+        {
+            return true;
+        }
+        let _ = entry_path;
+        false
+    }
+}
+
+fn resolve_existing_or_lexical(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name())
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+    {
+        return canon_parent.join(file_name);
+    }
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn add_missing_referenced_files(

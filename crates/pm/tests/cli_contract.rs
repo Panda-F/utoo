@@ -577,6 +577,78 @@ fn pack_recursive_detects_output_filename_collision_before_writing() {
 }
 
 #[test]
+fn pack_recursive_detects_case_insensitive_filename_collision() {
+    let project = tempdir().unwrap();
+    let root = project.path();
+
+    // Probe whether this temporary volume is case-insensitive.
+    let probe_upper = root.join(".case-probe-A");
+    fs::write(&probe_upper, "probe").unwrap();
+    let probe_lower = root.join(".case-probe-a");
+    let is_case_insensitive = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            matches!(
+                (
+                    fs::symlink_metadata(&probe_upper),
+                    fs::symlink_metadata(&probe_lower)
+                ),
+                (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino()
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            probe_lower.exists()
+        }
+    };
+    let _ = fs::remove_file(&probe_upper);
+    if !is_case_insensitive {
+        return;
+    }
+
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+
+    let scoped = root.join("packages/scoped");
+    fs::create_dir_all(&scoped).unwrap();
+    fs::write(
+        scoped.join("package.json"),
+        r#"{"name":"@foo/bar","version":"1.0.0-RC","files":["index.js"]}"#,
+    )
+    .unwrap();
+    fs::write(scoped.join("index.js"), "export const a = 1;\n").unwrap();
+
+    let flat = root.join("packages/flat");
+    fs::create_dir_all(&flat).unwrap();
+    fs::write(
+        flat.join("package.json"),
+        r#"{"name":"foo-bar","version":"1.0.0-rc","files":["index.js"]}"#,
+    )
+    .unwrap();
+    fs::write(flat.join("index.js"), "export const b = 2;\n").unwrap();
+
+    let output = utoo()
+        .current_dir(root)
+        .args(["--json", "pm-pack", "-r", "--pack-destination", "out"])
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let value: Value = serde_json::from_slice(&output.stderr).unwrap();
+    let message = value["error"]["message"].as_str().unwrap();
+    assert!(message.contains("@foo/bar"), "message={message}");
+    assert!(message.contains("foo-bar"), "message={message}");
+    assert!(
+        !root.join("out").exists(),
+        "case-insensitive collision must fail before touching the destination"
+    );
+}
+
+#[test]
 fn pack_filter_scope_wildcard_respects_slash_boundary() {
     let project = tempdir().unwrap();
     let root = project.path();
@@ -638,49 +710,134 @@ fn pack_recursive_keeps_generated_tarballs_out_of_later_packages() {
     fs::write(pkg_a.join("index.js"), "export const a = 1;\n").unwrap();
 
     let pkg_b = root.join("packages/pkg-b");
-    fs::create_dir_all(&pkg_b).unwrap();
+    fs::create_dir_all(pkg_b.join("fixtures")).unwrap();
     fs::write(
         pkg_b.join("package.json"),
         r#"{"name":"pkg-b","version":"2.0.0","dependencies":{"pkg-a":"workspace:^"}}"#,
     )
     .unwrap();
     fs::write(pkg_b.join("index.js"), "export const b = 2;\n").unwrap();
+    fs::write(pkg_b.join("fixtures/keep.tgz"), b"intentionally bundled").unwrap();
 
-    // Run from packages/pkg-b with a relative --pack-destination inside pkg-b.
-    let output = utoo()
-        .current_dir(&pkg_b)
-        .args(["--json", "pm-pack", "-r", "--pack-destination", "tarballs"])
+    // Run twice from packages/pkg-b with a relative --pack-destination inside pkg-b
+    // so both the initial run and a subsequent run over existing tarballs are verified.
+    for run in 1..=2 {
+        let output = utoo()
+            .current_dir(&pkg_b)
+            .args(["--json", "pm-pack", "-r", "--pack-destination", "tarballs"])
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "run={run} stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let tarball_a = pkg_b.join("tarballs/pkg-a-1.0.0.tgz");
+        let tarball_b = pkg_b.join("tarballs/pkg-b-2.0.0.tgz");
+        assert!(tarball_a.exists());
+        assert!(tarball_b.exists());
+
+        let decoder = GzDecoder::new(fs::File::open(&tarball_b).unwrap());
+        let mut archive = Archive::new(decoder);
+        let entries: Vec<String> = archive
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry == "package/fixtures/keep.tgz"),
+            "run={run}: intentionally bundled .tgz should remain included: {entries:?}"
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| entry.starts_with("package/tarballs/")),
+            "run={run}: pkg-b tarball should not contain planned output tarballs: {entries:?}"
+        );
+    }
+}
+
+#[test]
+fn pack_filter_preserves_invocation_init_cwd_for_lifecycle_hooks() {
+    let project = tempdir().unwrap();
+    let root = project.path();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+
+    let pkg_a = root.join("packages/pkg-a");
+    fs::create_dir_all(&pkg_a).unwrap();
+    fs::write(
+        pkg_a.join("record-env.js"),
+        r#"const fs = require("fs");
+fs.writeFileSync(
+  process.env.RECORD_PATH,
+  JSON.stringify({ cwd: fs.realpathSync(process.cwd()), initCwd: fs.realpathSync(process.env.INIT_CWD) })
+);
+"#,
+    )
+    .unwrap();
+    fs::write(
+        pkg_a.join("package.json"),
+        r#"{
+  "name": "@scope/pkg-a",
+  "version": "1.0.0",
+  "scripts": {
+    "prepack": "node record-env.js"
+  }
+}"#,
+    )
+    .unwrap();
+
+    let direct_record = root.join("direct.json");
+    let direct = utoo()
+        .current_dir(&pkg_a)
+        .env("RECORD_PATH", &direct_record)
+        .args(["--json", "pm-pack", "--dry-run"])
         .output()
         .unwrap();
-
     assert!(
-        output.status.success(),
+        direct.status.success(),
         "{}",
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&direct.stderr)
     );
-    let tarball_a = pkg_b.join("tarballs/pkg-a-1.0.0.tgz");
-    let tarball_b = pkg_b.join("tarballs/pkg-b-2.0.0.tgz");
-    assert!(tarball_a.exists());
-    assert!(tarball_b.exists());
 
-    let decoder = GzDecoder::new(fs::File::open(&tarball_b).unwrap());
-    let mut archive = Archive::new(decoder);
-    let entries: Vec<String> = archive
-        .entries()
-        .unwrap()
-        .map(|entry| {
-            entry
-                .unwrap()
-                .path()
-                .unwrap()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
+    let filtered_record = root.join("filtered.json");
+    let filtered = utoo()
+        .current_dir(&pkg_a)
+        .env("RECORD_PATH", &filtered_record)
+        .args(["--json", "pm-pack", "--filter", "@scope/pkg-a", "--dry-run"])
+        .output()
+        .unwrap();
     assert!(
-        !entries.iter().any(|entry| entry.ends_with(".tgz")),
-        "pkg-b tarball should not contain earlier generated tarballs: {entries:?}"
+        filtered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&filtered.stderr)
     );
+
+    let direct_env: Value =
+        serde_json::from_str(&fs::read_to_string(&direct_record).unwrap()).unwrap();
+    let filtered_env: Value =
+        serde_json::from_str(&fs::read_to_string(&filtered_record).unwrap()).unwrap();
+    let expected_pkg_a = fs::canonicalize(&pkg_a)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(direct_env["cwd"], expected_pkg_a);
+    assert_eq!(direct_env["initCwd"], expected_pkg_a);
+    assert_eq!(filtered_env, direct_env);
 }
 
 #[test]

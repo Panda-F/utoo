@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use utoo_ruborist::graph::EdgeType;
-use utoo_ruborist::model::manifest::NodeManifest;
 
 /// Normalized workspace selection.
 ///
@@ -130,10 +129,7 @@ impl WorkspaceService {
                 .expect("workspace node index must be valid");
             let name = node.name.clone();
 
-            if matches!(
-                &node.manifest,
-                NodeManifest::Local(pkg) if pkg.private.unwrap_or(false)
-            ) {
+            if node.manifest.is_private() {
                 private_names.insert(name.clone());
             }
 
@@ -321,17 +317,19 @@ pub struct WorkspaceJson {
 /// path via [`matches_pattern`], which handles both literal equality and the
 /// `*` glob forms supported elsewhere in the codebase (e.g. `packages/*`).
 fn expand_filters(nodes: &[WorkspaceNode], filters: &[String]) -> Result<BTreeSet<String>> {
-    // Stringify each node's relative path once instead of per filter.
+    // Normalize path separators once so slash-delimited globs like `packages/*`
+    // work identically on Windows where `PathBuf` uses `\`.
     let node_paths: Vec<(&str, String)> = nodes
         .iter()
-        .map(|n| (n.name.as_str(), n.path.to_string_lossy().into_owned()))
+        .map(|n| (n.name.as_str(), n.path.to_string_lossy().replace('\\', "/")))
         .collect();
 
     let mut selected = BTreeSet::new();
     for filter in filters {
+        let normalized_filter = filter.replace('\\', "/");
         let mut matched = false;
         for (name, path) in &node_paths {
-            if matches_pattern(name, filter) || matches_pattern(path, filter) {
+            if matches_pattern(name, filter) || matches_pattern(path, &normalized_filter) {
                 selected.insert((*name).to_string());
                 matched = true;
             }
@@ -666,6 +664,28 @@ mod tests {
 
         // No-match name errors
         assert!(expand_filters(&nodes, &["does-not-exist".into()]).is_err());
+
+        // Windows-style backslash paths normalize to `/` while preserving the
+        // `/` boundary so `packages-extra/c` stays excluded.
+        let win_nodes = vec![
+            WorkspaceNode {
+                name: "pkg-a".into(),
+                path: PathBuf::from("packages").join("a"),
+            },
+            WorkspaceNode {
+                name: "pkg-b".into(),
+                path: PathBuf::from(r"packages\b"),
+            },
+            WorkspaceNode {
+                name: "pkg-extra".into(),
+                path: PathBuf::from("packages-extra").join("c"),
+            },
+        ];
+        let matched = expand_filters(&win_nodes, &["packages/*".into()]).unwrap();
+        assert_eq!(matched.len(), 2);
+        assert!(matched.contains("pkg-a"));
+        assert!(matched.contains("pkg-b"));
+        assert!(!matched.contains("pkg-extra"));
     }
 
     #[tokio::test]
