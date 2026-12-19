@@ -85,8 +85,32 @@ enum LockEntryAction {
     Clone,
 }
 
-fn classify_lock_entry(package: &Package, omit: &HashSet<OmitType>) -> LockEntryAction {
-    if should_omit_package(package, omit) {
+fn should_omit_lock_entry(
+    package: &Package,
+    target: Option<&Package>,
+    omit: &HashSet<OmitType>,
+) -> bool {
+    should_omit_package(package, omit) || target.is_some_and(|t| should_omit_package(t, omit))
+}
+
+/// Whether a lockfile package is purely optional under the active `omit` set.
+///
+/// - `optional: true` means every path to the package is optional.
+/// - `devOptional: true` (npm lockfile format) means the package has both a
+///   required dev path and a non-dev optional path: it is required during a
+///   default install, and becomes optional only when `--omit=dev` drops the
+///   dev path.
+fn is_optional_for_omit(package: &Package, omit: &HashSet<OmitType>) -> bool {
+    package.optional == Some(true)
+        || (package.dev_optional == Some(true) && omit.contains(&OmitType::Dev))
+}
+
+fn classify_lock_entry(
+    package: &Package,
+    target: Option<&Package>,
+    omit: &HashSet<OmitType>,
+) -> LockEntryAction {
+    if should_omit_lock_entry(package, target, omit) {
         LockEntryAction::Skip
     } else if package.link.is_some() {
         LockEntryAction::Link
@@ -161,7 +185,7 @@ fn resolve_link_target<'a>(
 ///
 /// For `link: true` entries whose metadata lives on the resolved target entry
 /// (npm's two-entry lockfile format for `file:` directory deps), `target`
-/// supplies the target entry's `os`/`cpu`/`optional`/`version` fields.
+/// supplies the target entry's `os`/`cpu`/`optional`/`devOptional`/`version` fields.
 ///
 /// - Returns `Ok(true)` when the package is compatible and should be installed.
 /// - Returns `Ok(false)` when an optional package is incompatible and should be skipped.
@@ -170,6 +194,7 @@ fn check_platform_compatibility(
     path: &str,
     package: &Package,
     target: Option<&Package>,
+    omit: &HashSet<OmitType>,
 ) -> Result<bool> {
     let os = package
         .os
@@ -186,11 +211,17 @@ fn check_platform_compatibility(
         return Ok(true);
     }
 
-    if package.is_optional() || target.is_some_and(Package::is_optional) {
+    if is_optional_for_omit(package, omit) || target.is_some_and(|t| is_optional_for_omit(t, omit))
+    {
         return Ok(false);
     }
 
-    let name = package.get_name(path);
+    let name = package
+        .name
+        .as_deref()
+        .or_else(|| target.and_then(|t| t.name.as_deref()))
+        .map(String::from)
+        .unwrap_or_else(|| package.get_name(path));
     let version = package
         .version
         .as_deref()
@@ -207,6 +238,17 @@ fn validate_required_platforms(
     omit: &HashSet<OmitType>,
 ) -> Result<()> {
     let packages_by_path = build_package_lookup(groups);
+    let link_target_paths: HashSet<&str> = groups
+        .values()
+        .flatten()
+        .filter_map(|(_, package)| {
+            if package.link != Some(true) {
+                return None;
+            }
+            let resolved = package.resolved.as_deref()?;
+            Some(resolved.strip_prefix("file:").unwrap_or(resolved))
+        })
+        .collect();
     let mut entries: Vec<(&str, &Package)> = groups
         .values()
         .flatten()
@@ -215,11 +257,20 @@ fn validate_required_platforms(
     entries.sort_unstable_by_key(|(path, _)| *path);
 
     for (path, package) in entries {
-        if matches!(classify_lock_entry(package, omit), LockEntryAction::Skip) {
+        // Target entries referenced by a `link: true` entry (npm's two-entry
+        // `file:` lockfile format) are validated through their `node_modules/`
+        // link entry so errors report the package name and omit checks apply once.
+        if !is_node_modules_path(path) && link_target_paths.contains(path) {
             continue;
         }
         let target = resolve_link_target(package, &packages_by_path);
-        check_platform_compatibility(path, package, target)?;
+        if matches!(
+            classify_lock_entry(package, target, omit),
+            LockEntryAction::Skip
+        ) {
+            continue;
+        }
+        check_platform_compatibility(path, package, target, omit)?;
     }
 
     Ok(())
@@ -287,7 +338,8 @@ async fn reify_packages(
 
         if let Some(packages) = groups.get(depth) {
             for (path, package) in packages.iter() {
-                let action = classify_lock_entry(package, omit);
+                let link_target = resolve_link_target(package, &packages_by_path);
+                let action = classify_lock_entry(package, link_target, omit);
                 if matches!(action, LockEntryAction::Skip) {
                     PROGRESS_BAR.inc(1);
                     continue;
@@ -316,8 +368,7 @@ async fn reify_packages(
                     // Skip optional packages (including `file:` directory links)
                     // when cpu or os is not compatible; reject non-optional
                     // platform mismatches with EBADPLATFORM before creating links.
-                    let link_target = resolve_link_target(package, &packages_by_path);
-                    if !check_platform_compatibility(path, package, link_target)? {
+                    if !check_platform_compatibility(path, package, link_target, omit)? {
                         PROGRESS_BAR.inc(1);
                         continue;
                     }
@@ -350,8 +401,8 @@ async fn reify_packages(
                         ClonePolicy::Shared
                     };
 
-                    // Check if this is an optional dependency
-                    let is_optional = package.is_optional();
+                    // Check if this is an optional dependency under the active omit set
+                    let is_optional = is_optional_for_omit(package, omit);
 
                     clone_tasks.push(async move {
                         if let Err(e) = scheduler
@@ -531,7 +582,10 @@ impl InstallService {
                 // can't drift. The platform filter lives in the shared
                 // `prefetch_tarball` gate (same one the resolver event path
                 // uses) for the same reason.
-                if !matches!(classify_lock_entry(package, omit), LockEntryAction::Clone) {
+                if !matches!(
+                    classify_lock_entry(package, None, omit),
+                    LockEntryAction::Clone
+                ) {
                     continue;
                 }
                 if let (Some(version), Some(resolved)) =
@@ -1022,8 +1076,15 @@ mod tests {
             os: Some(bad_os.clone()),
             ..Package::default()
         };
+        let empty_omit = HashSet::new();
         assert!(
-            !check_platform_compatibility("node_modules/opt-native", &optional_pkg, None).unwrap(),
+            !check_platform_compatibility(
+                "node_modules/opt-native",
+                &optional_pkg,
+                None,
+                &empty_omit,
+            )
+            .unwrap(),
             "incompatible optional dependency should be skipped"
         );
 
@@ -1033,9 +1094,14 @@ mod tests {
             os: Some(bad_os),
             ..Package::default()
         };
-        let err = check_platform_compatibility("node_modules/req-native", &required_os_pkg, None)
-            .unwrap_err()
-            .to_string();
+        let err = check_platform_compatibility(
+            "node_modules/req-native",
+            &required_os_pkg,
+            None,
+            &empty_omit,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("EBADPLATFORM"), "got: {err}");
         assert!(err.contains("req-native@2.0.0"), "got: {err}");
         assert!(err.contains("os=[never-matching-os]"), "got: {err}");
@@ -1046,9 +1112,14 @@ mod tests {
             cpu: Some(bad_cpu),
             ..Package::default()
         };
-        let err = check_platform_compatibility("node_modules/req-cpu", &required_cpu_pkg, None)
-            .unwrap_err()
-            .to_string();
+        let err = check_platform_compatibility(
+            "node_modules/req-cpu",
+            &required_cpu_pkg,
+            None,
+            &empty_omit,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("EBADPLATFORM"), "got: {err}");
         assert!(err.contains("req-cpu@3.0.0"), "got: {err}");
         assert!(err.contains("cpu=[never-matching-cpu]"), "got: {err}");
@@ -1178,7 +1249,8 @@ mod tests {
         .unwrap();
         assert!(!temp.path().join("node_modules/native").exists());
 
-        // Non-optional two-entry `file:` lockfile must reject with EBADPLATFORM.
+        // Non-optional two-entry `file:` lockfile must reject with EBADPLATFORM
+        // and report the package name (`native@1.0.0`), not `unknown@1.0.0`.
         let two_entry_required_target = Package {
             version: Some("1.0.0".to_string()),
             os: Some(PlatformConstraint::Many(vec![
@@ -1188,11 +1260,67 @@ mod tests {
         };
         let mut two_entry_req_groups = HashMap::new();
         two_entry_req_groups.insert(0, vec![("native".to_string(), two_entry_required_target)]);
-        two_entry_req_groups.insert(1, vec![("node_modules/native".to_string(), two_entry_link)]);
+        two_entry_req_groups.insert(
+            1,
+            vec![("node_modules/native".to_string(), two_entry_link.clone())],
+        );
         let err = validate_required_platforms(&two_entry_req_groups, &HashSet::new())
             .unwrap_err()
             .to_string();
         assert!(err.contains("EBADPLATFORM"), "got: {err}");
+        assert!(err.contains("native@1.0.0"), "got: {err}");
+
+        // Two-entry `file:` lockfile with `dev: true` on the target entry must be
+        // omitted cleanly when `--omit=dev` is set (no EBADPLATFORM and no link).
+        let two_entry_dev_target = Package {
+            version: Some("1.0.0".to_string()),
+            dev: Some(true),
+            os: Some(PlatformConstraint::Many(vec![
+                "never-matching-os".to_string(),
+            ])),
+            ..Package::default()
+        };
+        let mut two_entry_dev_groups = HashMap::new();
+        two_entry_dev_groups.insert(0, vec![("native".to_string(), two_entry_dev_target)]);
+        two_entry_dev_groups.insert(1, vec![("node_modules/native".to_string(), two_entry_link)]);
+        let omit_dev = HashSet::from([OmitType::Dev]);
+        assert!(validate_required_platforms(&two_entry_dev_groups, &omit_dev).is_ok());
+        reify_packages(
+            &two_entry_dev_groups,
+            temp.path(),
+            &omit_dev,
+            &scheduler,
+            ReifyMode::Incremental,
+        )
+        .await
+        .unwrap();
+        assert!(!temp.path().join("node_modules/native").exists());
+
+        // `devOptional` entry: required during default install (dev path active),
+        // optional when `--omit=dev` leaves only the optional path.
+        let dev_optional_pkg = Package {
+            name: Some("shared-native".to_string()),
+            version: Some("1.0.0".to_string()),
+            dev_optional: Some(true),
+            os: Some(PlatformConstraint::Many(vec![
+                "never-matching-os".to_string(),
+            ])),
+            ..Package::default()
+        };
+        let mut dev_opt_groups = HashMap::new();
+        dev_opt_groups.insert(
+            1,
+            vec![("node_modules/shared-native".to_string(), dev_optional_pkg)],
+        );
+        let default_err = validate_required_platforms(&dev_opt_groups, &HashSet::new())
+            .unwrap_err()
+            .to_string();
+        assert!(default_err.contains("EBADPLATFORM"), "got: {default_err}");
+        assert!(
+            default_err.contains("shared-native@1.0.0"),
+            "got: {default_err}"
+        );
+        assert!(validate_required_platforms(&dev_opt_groups, &omit_dev).is_ok());
 
         scheduler_handle.shutdown().await;
     }

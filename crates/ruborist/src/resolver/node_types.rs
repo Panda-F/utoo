@@ -72,9 +72,10 @@ fn update_node_type_from_resolved_edge(
     );
 
     let target_is_required_dev = to_node.is_dev && !to_node.is_optional;
-    let target_is_required_peer = to_node.is_peer && !to_node.is_optional;
+    let target_is_required_peer = to_node.is_peer && !to_node.is_dev && !to_node.is_optional;
     let source_is_required_dev = source_flags.is_dev && !source_flags.is_optional;
-    let source_is_required_peer = source_flags.is_peer && !source_flags.is_optional;
+    let source_is_required_peer =
+        source_flags.is_peer && !source_flags.is_dev && !source_flags.is_optional;
 
     if optional_peer {
         // Optional peer edges opportunistically bind to a package supplied
@@ -93,19 +94,21 @@ fn update_node_type_from_resolved_edge(
                 to_node.is_peer = false;
             }
             EdgeType::Dev => {
-                if !to_node.is_prod {
+                if !to_node.is_prod && !target_is_required_peer {
                     to_node.is_dev = true;
                     to_node.is_optional = false;
                 }
             }
             EdgeType::Optional => {
-                if !to_node.is_prod && !to_node.is_dev && !target_is_required_peer {
+                if !to_node.is_prod && !target_is_required_dev && !target_is_required_peer {
                     to_node.is_optional = true;
+                    to_node.is_dev = false;
                 }
             }
             EdgeType::Peer => {
-                if !to_node.is_prod && !to_node.is_dev {
+                if !to_node.is_prod {
                     to_node.is_peer = true;
+                    to_node.is_dev = false;
                     to_node.is_optional = false;
                 }
             }
@@ -116,25 +119,29 @@ fn update_node_type_from_resolved_edge(
         to_node.is_dev = false;
         to_node.is_optional = false;
         to_node.is_peer = false;
+    } else if source_is_required_peer && *edge_type != EdgeType::Optional {
+        // Required non-dev peer source with non-optional edge -> target becomes required peer
+        if !to_node.is_prod {
+            to_node.is_peer = true;
+            to_node.is_dev = false;
+            to_node.is_optional = false;
+        }
     } else if source_is_required_dev && *edge_type != EdgeType::Optional {
         // Required dev source with non-optional edge -> target becomes required dev
         // (clears any earlier optional mark so traversal order cannot leave stale optional=true)
-        if !to_node.is_prod {
+        if !to_node.is_prod && !target_is_required_peer {
             to_node.is_dev = true;
-            to_node.is_optional = false;
-        }
-    } else if source_is_required_peer && *edge_type != EdgeType::Optional {
-        // Required peer source with non-optional edge -> target becomes required peer
-        if !to_node.is_prod && !to_node.is_dev {
-            to_node.is_peer = true;
             to_node.is_optional = false;
         }
     } else if *edge_type == EdgeType::Optional || source_flags.is_optional {
         // Optional edge or optional/devOptional source -> target is optional
         // unless already required (prod, required dev, or required peer)
         if !to_node.is_prod && !target_is_required_dev && !target_is_required_peer {
-            to_node.is_optional = true;
-            if source_flags.is_dev {
+            if !source_flags.is_dev {
+                to_node.is_optional = true;
+                to_node.is_dev = false;
+            } else if !to_node.is_optional {
+                to_node.is_optional = true;
                 to_node.is_dev = true;
             }
         }
@@ -715,6 +722,43 @@ mod tests {
             assert!(
                 !t.is_prod && t.is_dev && !t.is_optional,
                 "reverse={reverse}"
+            );
+        }
+    }
+
+    #[test]
+    fn required_peer_dominates_workspace_dev_regardless_of_edge_order() {
+        // Root required peerDependencies + workspace member devDependencies must
+        // preserve the non-dev peer path (`peer=true, dev=false, optional=false`)
+        // in both traversal orders so `--omit=dev` still installs it.
+        for reverse in [false, true] {
+            let root_pkg = PackageJson::new("root", "1.0.0");
+            let mut graph = DependencyGraph::from_package_json(PathBuf::from("."), root_pkg);
+            let root = graph.root_index;
+
+            let ws_pkg = PackageJson::new("app", "1.0.0");
+            let ws_node =
+                PackageNode::workspace_from_package_json(PathBuf::from("packages/app"), ws_pkg);
+            let ws = graph.add_node(ws_node);
+
+            let shared = graph.add_node(PackageNode::from_version_manifest(
+                "is-number".to_string(),
+                PathBuf::from("node_modules/is-number"),
+                Arc::new(create_version_manifest("is-number", "7.0.0")),
+            ));
+
+            if reverse {
+                update_node_type_from_edge(&mut graph, ws, shared, &EdgeType::Dev);
+                update_node_type_from_edge(&mut graph, root, shared, &EdgeType::Peer);
+            } else {
+                update_node_type_from_edge(&mut graph, root, shared, &EdgeType::Peer);
+                update_node_type_from_edge(&mut graph, ws, shared, &EdgeType::Dev);
+            }
+
+            let node = graph.get_node(shared).unwrap();
+            assert!(
+                !node.is_prod && !node.is_dev && node.is_peer && !node.is_optional,
+                "reverse={reverse}: {node:?}"
             );
         }
     }

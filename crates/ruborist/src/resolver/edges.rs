@@ -92,18 +92,23 @@ impl DependencySource for PackageJson {
     where
         F: FnMut(EdgeType, &str, &str),
     {
-        iter_deps(self.dependencies.as_ref(), EdgeType::Prod, &mut f);
+        // Match npm's same-manifest rule (and `CoreVersionManifest`): when a
+        // package appears in both `dependencies` and `optionalDependencies` of
+        // the same manifest, `optionalDependencies` takes precedence so it does
+        // not emit a duplicate Prod edge.
+        let optional_deps = self.optional_dependencies.as_ref();
+        for (name, spec) in self.dependencies.as_ref().into_iter().flatten() {
+            if !optional_deps.is_some_and(|opt| opt.contains_key(name)) {
+                f(EdgeType::Prod, name, spec);
+            }
+        }
         if dev_deps == DevDeps::Include {
             iter_deps(self.dev_dependencies.as_ref(), EdgeType::Dev, &mut f);
         }
         if peer_deps == PeerDeps::Include {
             iter_deps(self.peer_dependencies.as_ref(), EdgeType::Peer, &mut f);
         }
-        iter_deps(
-            self.optional_dependencies.as_ref(),
-            EdgeType::Optional,
-            &mut f,
-        );
+        iter_deps(optional_deps, EdgeType::Optional, &mut f);
     }
 }
 
@@ -170,4 +175,37 @@ pub fn add_edges_from<S: DependencySource>(
             .unwrap_or(spec);
         graph.add_dependency_edge(node_index, name, resolved, edge_type);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_json_optional_overrides_same_manifest_prod_dep() {
+        let mut pkg = PackageJson::new("root", "1.0.0");
+        pkg.dependencies = Some(HashMap::from([
+            ("native".to_string(), "1.0.0".to_string()),
+            ("regular".to_string(), "1.0.0".to_string()),
+        ]));
+        pkg.optional_dependencies =
+            Some(HashMap::from([("native".to_string(), "1.0.0".to_string())]));
+
+        let mut edges = Vec::new();
+        pkg.for_each_dep(
+            PeerDeps::Include,
+            DevDeps::Include,
+            |edge_type, name, spec| {
+                edges.push((edge_type, name.to_string(), spec.to_string()));
+            },
+        );
+
+        assert!(edges.contains(&(EdgeType::Prod, "regular".to_string(), "1.0.0".to_string())));
+        assert!(edges.contains(&(
+            EdgeType::Optional,
+            "native".to_string(),
+            "1.0.0".to_string()
+        )));
+        assert!(!edges.contains(&(EdgeType::Prod, "native".to_string(), "1.0.0".to_string())));
+    }
 }

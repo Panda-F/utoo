@@ -375,3 +375,485 @@ fn required_peer_with_optional_peer_consumer_still_rejects_incompatible_platform
     assert!(combined.contains("EBADPLATFORM"), "got: {combined}");
     assert!(combined.contains("native@1.0.0"), "got: {combined}");
 }
+
+#[test]
+fn root_required_peer_with_workspace_dev_is_installed_with_omit_dev() {
+    let mut server = mockito::Server::new();
+    let base_url = server.url();
+
+    let is_number_tgz = build_tgz(&[(
+        "package.json",
+        &json!({ "name": "is-number", "version": "7.0.0" }).to_string(),
+        0o644,
+    )]);
+    let is_number_manifest = json!({
+        "name": "is-number",
+        "version": "7.0.0",
+        "dist": {
+            "tarball": format!("{base_url}/is-number-7.0.0.tgz")
+        }
+    });
+
+    let _m1 = server
+        .mock("GET", "/is-number")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({
+                "name": "is-number",
+                "dist-tags": { "latest": "7.0.0" },
+                "versions": { "7.0.0": is_number_manifest }
+            })
+            .to_string(),
+        )
+        .create();
+    let _m2 = server
+        .mock("GET", "/is-number/7.0.0")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(is_number_manifest.to_string())
+        .create();
+    let _m3 = server
+        .mock("GET", "/is-number-7.0.0.tgz")
+        .with_status(200)
+        .with_body(is_number_tgz)
+        .create();
+
+    let project = tempdir().unwrap();
+    let cache = tempdir().unwrap();
+    fs::write(
+        project.path().join(".utoo.toml"),
+        "[values]\nlegacy-peer-deps = \"false\"\n",
+    )
+    .unwrap();
+    fs::write(
+        project.path().join("package.json"),
+        json!({
+            "name": "root",
+            "version": "1.0.0",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "peerDependencies": { "is-number": "7.0.0" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let app_dir = project.path().join("packages/app");
+    fs::create_dir_all(&app_dir).unwrap();
+    fs::write(
+        app_dir.join("package.json"),
+        json!({
+            "name": "app",
+            "version": "1.0.0",
+            "devDependencies": { "is-number": "7.0.0" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let output = utoo_cmd(project.path(), cache.path())
+        .args([
+            "install",
+            "--omit=dev",
+            "--registry",
+            &base_url,
+            "--ignore-scripts",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout={}, stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        project
+            .path()
+            .join("node_modules/is-number/package.json")
+            .exists(),
+        "required root peer must still be installed under --omit=dev"
+    );
+}
+
+#[test]
+fn same_manifest_optional_overrides_prod_dep_without_ebadplatform() {
+    let mut server = mockito::Server::new();
+    let base_url = server.url();
+
+    let bad_manifest = json!({
+        "name": "bad-native",
+        "version": "1.0.0",
+        "os": ["never-matching-os"],
+        "dist": {
+            "tarball": format!("{base_url}/bad-native-1.0.0.tgz")
+        }
+    });
+
+    let _m1 = server
+        .mock("GET", "/bad-native")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({
+                "name": "bad-native",
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": { "1.0.0": bad_manifest }
+            })
+            .to_string(),
+        )
+        .create();
+    let _m2 = server
+        .mock("GET", "/bad-native/1.0.0")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(bad_manifest.to_string())
+        .create();
+
+    // 1. Same manifest declares both dependencies and optionalDependencies -> skipped.
+    let project = tempdir().unwrap();
+    let cache = tempdir().unwrap();
+    fs::write(
+        project.path().join("package.json"),
+        json!({
+            "name": "root",
+            "version": "1.0.0",
+            "dependencies": { "bad-native": "1.0.0" },
+            "optionalDependencies": { "bad-native": "1.0.0" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let output = utoo_cmd(project.path(), cache.path())
+        .args(["install", "--registry", &base_url, "--ignore-scripts"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "same-manifest optional override should skip bad-native: stdout={}, stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!project.path().join("node_modules/bad-native").exists());
+
+    // 2. When another workspace member requires bad-native in dependencies, EBADPLATFORM still triggers.
+    let ws_project = tempdir().unwrap();
+    fs::write(
+        ws_project.path().join("package.json"),
+        json!({
+            "name": "root",
+            "version": "1.0.0",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "dependencies": { "bad-native": "1.0.0" },
+            "optionalDependencies": { "bad-native": "1.0.0" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let req_dir = ws_project.path().join("packages/consumer");
+    fs::create_dir_all(&req_dir).unwrap();
+    fs::write(
+        req_dir.join("package.json"),
+        json!({
+            "name": "consumer",
+            "version": "1.0.0",
+            "dependencies": { "bad-native": "1.0.0" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let ws_output = utoo_cmd(ws_project.path(), cache.path())
+        .args(["install", "--registry", &base_url, "--ignore-scripts"])
+        .output()
+        .unwrap();
+    assert!(!ws_output.status.success());
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&ws_output.stdout),
+        String::from_utf8_lossy(&ws_output.stderr)
+    );
+    assert!(combined.contains("EBADPLATFORM"), "got: {combined}");
+}
+
+#[test]
+fn dev_optional_rejects_on_default_install_and_skips_on_omit_dev() {
+    let mut server = mockito::Server::new();
+    let base_url = server.url();
+
+    let bad_tarball = format!("{base_url}/bad-native-1.0.0.tgz");
+    let bad_manifest = json!({
+        "name": "bad-native",
+        "version": "1.0.0",
+        "os": ["never-matching-os"],
+        "dist": {
+            "tarball": &bad_tarball
+        }
+    });
+
+    let _m1 = server
+        .mock("GET", "/bad-native")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({
+                "name": "bad-native",
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": { "1.0.0": bad_manifest }
+            })
+            .to_string(),
+        )
+        .create();
+    let _m2 = server
+        .mock("GET", "/bad-native/1.0.0")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(bad_manifest.to_string())
+        .create();
+
+    let setup_workspace = |dir: &std::path::Path, write_npm_lock: bool| {
+        fs::write(
+            dir.join("package.json"),
+            json!({
+                "name": "root",
+                "version": "1.0.0",
+                "private": true,
+                "workspaces": ["packages/*"],
+                "optionalDependencies": { "bad-native": "1.0.0" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let app_dir = dir.join("packages/app");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(
+            app_dir.join("package.json"),
+            json!({
+                "name": "app",
+                "version": "1.0.0",
+                "devDependencies": { "bad-native": "1.0.0" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        if write_npm_lock {
+            fs::write(
+                dir.join("package-lock.json"),
+                json!({
+                    "name": "root",
+                    "version": "1.0.0",
+                    "lockfileVersion": 3,
+                    "requires": true,
+                    "packages": {
+                        "": {
+                            "name": "root",
+                            "version": "1.0.0",
+                            "workspaces": ["packages/*"],
+                            "optionalDependencies": { "bad-native": "1.0.0" }
+                        },
+                        "packages/app": {
+                            "name": "app",
+                            "version": "1.0.0",
+                            "devDependencies": { "bad-native": "1.0.0" }
+                        },
+                        "node_modules/app": {
+                            "resolved": "packages/app",
+                            "link": true
+                        },
+                        "node_modules/bad-native": {
+                            "version": "1.0.0",
+                            "resolved": &bad_tarball,
+                            "devOptional": true,
+                            "os": ["never-matching-os"]
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+    };
+
+    let cache = tempdir().unwrap();
+
+    for with_lock in [false, true] {
+        // Default install: dev path is active, so EBADPLATFORM must trigger.
+        let default_dir = tempdir().unwrap();
+        setup_workspace(default_dir.path(), with_lock);
+        let default_out = utoo_cmd(default_dir.path(), cache.path())
+            .args(["install", "--registry", &base_url, "--ignore-scripts"])
+            .output()
+            .unwrap();
+        assert!(
+            !default_out.status.success(),
+            "with_lock={with_lock}: default install must fail with EBADPLATFORM"
+        );
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&default_out.stdout),
+            String::from_utf8_lossy(&default_out.stderr)
+        );
+        assert!(
+            combined.contains("EBADPLATFORM"),
+            "with_lock={with_lock}: {combined}"
+        );
+
+        // `--omit=dev`: only the optional path remains, so install succeeds and skips it.
+        let prod_dir = tempdir().unwrap();
+        setup_workspace(prod_dir.path(), with_lock);
+        let prod_out = utoo_cmd(prod_dir.path(), cache.path())
+            .args([
+                "install",
+                "--omit=dev",
+                "--registry",
+                &base_url,
+                "--ignore-scripts",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            prod_out.status.success(),
+            "with_lock={with_lock}: --omit=dev should succeed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&prod_out.stdout),
+            String::from_utf8_lossy(&prod_out.stderr)
+        );
+        assert!(!prod_dir.path().join("node_modules/bad-native").exists());
+    }
+}
+
+#[test]
+fn npm_two_entry_file_link_respects_omit_dev_and_reports_package_name() {
+    let cache = tempdir().unwrap();
+
+    // 1. `devDependencies.native = "file:./native"` with npm two-entry lockfile:
+    //    `--omit=dev` must succeed without creating `node_modules/native`.
+    let dev_project = tempdir().unwrap();
+    fs::create_dir_all(dev_project.path().join("native")).unwrap();
+    fs::write(
+        dev_project.path().join("native/package.json"),
+        json!({
+            "name": "native",
+            "version": "1.0.0",
+            "os": ["never-matching-os"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dev_project.path().join("package.json"),
+        json!({
+            "name": "root",
+            "version": "1.0.0",
+            "devDependencies": { "native": "file:./native" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dev_project.path().join("package-lock.json"),
+        json!({
+            "name": "root",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "root",
+                    "version": "1.0.0",
+                    "devDependencies": { "native": "file:./native" }
+                },
+                "native": {
+                    "version": "1.0.0",
+                    "dev": true,
+                    "os": ["never-matching-os"]
+                },
+                "node_modules/native": {
+                    "resolved": "native",
+                    "link": true
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let omit_out = utoo_cmd(dev_project.path(), cache.path())
+        .args(["install", "--omit=dev", "--ignore-scripts"])
+        .output()
+        .unwrap();
+    assert!(
+        omit_out.status.success(),
+        "stdout={}, stderr={}",
+        String::from_utf8_lossy(&omit_out.stdout),
+        String::from_utf8_lossy(&omit_out.stderr)
+    );
+    assert!(!dev_project.path().join("node_modules/native").exists());
+
+    // 2. `dependencies.native = "file:./native"` with npm two-entry lockfile:
+    //    must reject with EBADPLATFORM naming `native@1.0.0` (not `unknown@1.0.0`).
+    let req_project = tempdir().unwrap();
+    fs::create_dir_all(req_project.path().join("native")).unwrap();
+    fs::write(
+        req_project.path().join("native/package.json"),
+        json!({
+            "name": "native",
+            "version": "1.0.0",
+            "os": ["never-matching-os"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        req_project.path().join("package.json"),
+        json!({
+            "name": "root",
+            "version": "1.0.0",
+            "dependencies": { "native": "file:./native" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        req_project.path().join("package-lock.json"),
+        json!({
+            "name": "root",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "root",
+                    "version": "1.0.0",
+                    "dependencies": { "native": "file:./native" }
+                },
+                "native": {
+                    "version": "1.0.0",
+                    "os": ["never-matching-os"]
+                },
+                "node_modules/native": {
+                    "resolved": "native",
+                    "link": true
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let req_out = utoo_cmd(req_project.path(), cache.path())
+        .args(["install", "--ignore-scripts"])
+        .output()
+        .unwrap();
+    assert!(!req_out.status.success());
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&req_out.stdout),
+        String::from_utf8_lossy(&req_out.stderr)
+    );
+    assert!(combined.contains("EBADPLATFORM"), "got: {combined}");
+    assert!(combined.contains("native@1.0.0"), "got: {combined}");
+    assert!(!combined.contains("unknown@1.0.0"), "got: {combined}");
+}
